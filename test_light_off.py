@@ -1,27 +1,15 @@
 """
 Тести для ДТЕК моніторингу
 """
-import json
-from pathlib import Path
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 import fakeredis
 
 import main as main_module
 from config import REDIS_PORT, REDIS_HOST
-from main import (
-    FetchResult,
-    parse_shutdowns,
-    _extract_balanced_json,
-    _with_jitter,
-    _calculate_degraded_wait_seconds,
-    _fetch_with_recovery_ladder,
-    _parse_cookie_header,
-    _read_page_content_with_retries,
-    _save_block_debug_artifacts,
-    DEGRADED_MIN_MINUTES,
-    DEGRADED_MAX_MINUTES,
-)
+from main import parse_shutdowns, read_schedule, publish_changes
 from senders import generate_schedule_message, calculate_total_outage_hours
 from storage import ScheduleStorage
 
@@ -334,232 +322,63 @@ class TestMessages:
         assert "Без світла: 1 год 30 хв" in message
 
 
-class TestPollingIntervals:
-    """Тести нової логіки jitter + degraded polling"""
-
-    def test_with_jitter_zero_percent(self):
-        """Без jitter значення має бути незмінним"""
-        assert _with_jitter(1200, 0) == 1200
-
-    def test_with_jitter_positive_range(self, monkeypatch):
-        """Jitter має змінювати інтервал у межах очікуваного spread"""
-        # spread = 20% від 1000 = 200
-        monkeypatch.setattr("main.random.randint", lambda a, b: 200)
-        assert _with_jitter(1000, 20) == 1200
-        monkeypatch.setattr("main.random.randint", lambda a, b: 0)
-        assert _with_jitter(1000, 20) == 1000
-
-    def test_calculate_degraded_wait_first_level(self):
-        """Перший degraded-рівень не менший за мінімально допустимий"""
-        wait_seconds = _calculate_degraded_wait_seconds(error_count=1, degraded_level=1)
-        assert wait_seconds >= DEGRADED_MIN_MINUTES * 60
-
-    def test_calculate_degraded_wait_capped(self):
-        """Degraded інтервал має обмеження зверху"""
-        wait_seconds = _calculate_degraded_wait_seconds(error_count=1, degraded_level=20)
-        assert wait_seconds <= max(DEGRADED_MIN_MINUTES, DEGRADED_MAX_MINUTES) * 60
+NOW = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
 
 
-class TestRecoveryFlow:
-    """Тести recovery ladder і debug artifacts"""
-
-    def test_parse_cookie_header(self):
-        cookies = _parse_cookie_header("visid=abc; incap=def")
-
-        assert cookies == [
-            {"name": "visid", "value": "abc", "domain": "www.dtek-krem.com.ua", "path": "/"},
-            {"name": "incap", "value": "def", "domain": "www.dtek-krem.com.ua", "path": "/"},
-        ]
-
-    def test_save_block_debug_artifacts(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(main_module, "BLOCK_DEBUG_ENABLED", True)
-        monkeypatch.setattr(main_module, "BLOCK_DEBUG_DIR", str(tmp_path))
-        monkeypatch.setattr(main_module, "BLOCK_DEBUG_MAX_ARTIFACTS", 5)
-
-        fetch_result = FetchResult(
-            content="<html>blocked</html>",
-            status="blocked",
-            mode="playwright_headless",
-            details={"response_status": 403},
-        )
-
-        meta_path = _save_block_debug_artifacts(fetch_result, "TEST_QUEUE")
-
-        assert meta_path is not None
-        assert meta_path.exists()
-        html_path = Path(str(meta_path).replace(".json", ".html"))
-        assert html_path.exists()
-        metadata = json.loads(meta_path.read_text(encoding="utf-8"))
-        assert metadata["queue"] == "TEST_QUEUE"
-        assert metadata["status"] == "blocked"
-        assert html_path.read_text(encoding="utf-8") == "<html>blocked</html>"
-
-    def test_fetch_with_recovery_ladder_recovers_after_block(self, monkeypatch, tmp_path):
-        monkeypatch.setattr(main_module, "AUTO_HEADFUL_ON_BLOCK", True)
-        monkeypatch.setattr(main_module, "BLOCK_DEBUG_ENABLED", True)
-        monkeypatch.setattr(main_module, "BLOCK_DEBUG_DIR", str(tmp_path))
-        monkeypatch.setattr(main_module, "BLOCK_DEBUG_MAX_ARTIFACTS", 5)
-
-        responses = iter(
-            [
-                FetchResult(content="<html>Incapsula incident ID</html>", status="blocked", mode="playwright_headless"),
-                FetchResult(content="<html>ok</html>", status="ok", mode="playwright_headless"),
-            ]
-        )
-
-        monkeypatch.setattr(main_module, "get_shutdowns_html", lambda recovery_step=0: next(responses))
-
-        result = _fetch_with_recovery_ladder("TEST_QUEUE")
-
-        assert result.status == "ok"
-        assert result.details["recovery_attempts"] == [
-            {"step": 0, "status": "blocked", "mode": "playwright_headless"},
-            {"step": 1, "status": "ok", "mode": "playwright_headless"},
-        ]
-        artifacts = list(tmp_path.glob("*.json"))
-        assert len(artifacts) == 1
-
-    def test_fetch_with_recovery_ladder_stops_before_headful_when_disabled(self, monkeypatch):
-        monkeypatch.setattr(main_module, "AUTO_HEADFUL_ON_BLOCK", False)
-
-        calls = []
-
-        def fake_get_shutdowns_html(recovery_step=0):
-            calls.append(recovery_step)
-            return FetchResult(content=None, status="error", mode=f"mode_{recovery_step}")
-
-        monkeypatch.setattr(main_module, "get_shutdowns_html", fake_get_shutdowns_html)
-        monkeypatch.setattr(main_module, "_save_block_debug_artifacts", lambda *args, **kwargs: None)
-
-        result = _fetch_with_recovery_ladder("TEST_QUEUE")
-
-        assert result.status == "error"
-        assert calls == [0, 1]
-        assert result.details["recovery_attempts"] == [
-            {"step": 0, "status": "error", "mode": "mode_0"},
-            {"step": 1, "status": "error", "mode": "mode_1"},
-        ]
-
-    def test_read_page_content_with_retries_recovers_after_navigation(self):
-        class FakePage:
-            def __init__(self):
-                self.calls = 0
-
-            def content(self):
-                self.calls += 1
-                if self.calls < 3:
-                    raise main_module.PlaywrightError(
-                        "Page.content: Unable to retrieve content because the page is navigating and changing the content."
-                    )
-                return "<html>ok</html>"
-
-            def wait_for_timeout(self, delay_ms):
-                return None
-
-        page = FakePage()
-
-        result = _read_page_content_with_retries(page, attempts=4, delay_ms=1)
-
-        assert result == "<html>ok</html>"
-        assert page.calls == 3
-
-    def test_read_page_content_with_retries_raises_non_navigation_error(self):
-        class FakePage:
-            def content(self):
-                raise main_module.PlaywrightError("Page closed")
-
-            def wait_for_timeout(self, delay_ms):
-                return None
-
-        page = FakePage()
-
-        with pytest.raises(main_module.PlaywrightError):
-            _read_page_content_with_retries(page, attempts=3, delay_ms=1)
+@pytest.fixture
+def snapshot(sample_raw_data):
+    return {
+        "regionId": "kyiv-region",
+        "lastUpdateStatus": {"ok": True, "at": NOW.isoformat()},
+        "lastUpdated": NOW.isoformat(),
+        "fact": {"data": {"1795989600": next(iter(sample_raw_data.values()))}},
+    }
 
 
-# ============= ТЕСТИ EXTRACT JSON =============
-
-class TestExtractJSON:
-    """Тести для витягування JSON"""
-
-    def test_extract_simple_json(self):
-        """Тест витягування простого JSON"""
-        text = 'var data = {"key": "value"};'
-        result = _extract_balanced_json(text, text.index('{'))
-
-        assert result == '{"key": "value"}'
-        assert json.loads(result) == {"key": "value"}
-
-    def test_extract_nested_json(self):
-        """Тест витягування вкладеного JSON"""
-        text = 'var data = {"outer": {"inner": "value"}};'
-        result = _extract_balanced_json(text, text.index('{'))
-
-        assert result == '{"outer": {"inner": "value"}}'
-        parsed = json.loads(result)
-        assert parsed['outer']['inner'] == 'value'
-
-    def test_extract_json_with_string_braces(self):
-        """Тест витягування JSON з дужками в рядках"""
-        text = 'var data = {"key": "value with { and }"};'
-        result = _extract_balanced_json(text, text.index('{'))
-
-        assert result == '{"key": "value with { and }"}'
-        parsed = json.loads(result)
-        assert parsed['key'] == 'value with { and }'
-
-    def test_extract_json_with_escaped_quotes(self):
-        """Тест витягування JSON з екранованими лапками"""
-        text = r'var data = {"key": "value with \" quote"};'
-        result = _extract_balanced_json(text, text.index('{'))
-
-        assert result is not None
-        assert '"key"' in result
-
-    def test_extract_json_complex(self):
-        """Тест витягування складного JSON"""
-        text = '''
-        DisconSchedule.fact = {
-            "data": {
-                "1732320000": {
-                    "GPV3.2": {"1": "yes", "2": "no"}
-                }
-            },
-            "update": "23.11.2025 19:15"
-        };
-        '''
-        start_pos = text.index('{')
-        result = _extract_balanced_json(text, start_pos)
-
-        assert result is not None
-        parsed = json.loads(result)
-        assert 'data' in parsed
-        assert 'update' in parsed
-        assert parsed['data']['1732320000']['GPV3.2']['1'] == 'yes'
-
-    def test_extract_json_invalid_start(self):
-        """Тест витягування з невалідної позиції"""
-        text = 'var data = {"key": "value"};'
-        result = _extract_balanced_json(text, 0)  # Не починається з {
-
-        assert result is None
-
-    def test_extract_json_out_of_bounds(self):
-        """Тест витягування з позиції за межами"""
-        text = 'var data = {"key": "value"};'
-        result = _extract_balanced_json(text, len(text) + 10)
-
-        assert result is None
+@pytest.mark.parametrize("failure", ["region", "failed", "stale", "partial", "unknown", "missing"])
+def test_invalid_snapshot(snapshot, failure):
+    hours = snapshot["fact"]["data"]["1795989600"]["GPV3.2"]
+    if failure == "region":
+        snapshot["regionId"] = "kyiv"
+    elif failure == "failed":
+        snapshot["lastUpdateStatus"]["ok"] = False
+    elif failure == "stale":
+        snapshot["lastUpdateStatus"]["at"] = (NOW - timedelta(days=1)).isoformat()
+    elif failure == "partial":
+        del hours["24"]
+    elif failure == "unknown":
+        hours["8"] = "unknown"
+    else:
+        snapshot["fact"]["data"].clear()
+    with pytest.raises(ValueError):
+        read_schedule(snapshot, "GPV3.2", NOW)
 
 
-# ============= ЗАПУСК ТЕСТІВ =============
+def test_restart_delivery(snapshot, monkeypatch):
+    server = fakeredis.FakeServer()
 
-if __name__ == '__main__':
-    # Запуск тестів з детальним виводом
-    pytest.main([
-        __file__,
-        '-v',  # Verbose
-        '-s',  # Показувати print
-        '--tb=short',  # Коротший traceback
-        '--color=yes'  # Кольоровий вивід
-    ])
+    def connect():
+        storage = ScheduleStorage("redis://localhost")
+        storage.redis = fakeredis.FakeRedis(server=server, decode_responses=True)
+        return storage
+
+    schedule = read_schedule(snapshot, "GPV3.2", NOW)
+    assert list(schedule) == ["2026-11-30"]
+    send = AsyncMock(side_effect=[False, True, True])
+    monkeypatch.setattr(main_module, "send_telegram_message", send)
+    publish_changes(connect(), schedule, "09:51")
+    publish_changes(connect(), schedule, "09:51")
+    publish_changes(connect(), schedule, "10:00")
+    assert send.await_count == 2
+    publish_changes(connect(), {"2026-11-30": []}, "11:00")
+    assert send.await_count == 3
+    assert len(connect().get_history(main_module.YOUR_QUEUE)) == 2
+
+
+def test_restart_with_previous_version_state(redis_storage, monkeypatch):
+    redis_storage.save_schedule("TEST_QUEUE", {"2026-11-29": [], "2026-11-30": ["5:00"]})
+    monkeypatch.setattr(main_module, "YOUR_QUEUE", "TEST_QUEUE")
+    send = AsyncMock()
+    monkeypatch.setattr(main_module, "send_telegram_message", send)
+    publish_changes(redis_storage, {"2026-11-30": ["5:00"]}, "12:00")
+    send.assert_not_awaited()
