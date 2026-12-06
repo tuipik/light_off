@@ -1,4 +1,5 @@
 import asyncio
+from math import ceil
 from datetime import datetime, timedelta, timezone
 from time import monotonic, sleep
 from zoneinfo import ZoneInfo
@@ -62,11 +63,13 @@ def read_schedule(snapshot, queue_name, now):
     return schedule
 
 
-def publish_changes(storage, schedule, update):
+def publish_changes(storage, schedule, update, next_check_minutes=None):
+    if next_check_minutes is None:
+        next_check_minutes = CHECK_INTERVAL_MINUTES
     current = storage.get_current_schedule(YOUR_QUEUE) or {}
     previous = current.get("schedule", {})
     if all(previous.get(day) == slots for day, slots in schedule.items()):
-        logger.info("%s · графік без змін · наступна перевірка через %s хв", YOUR_QUEUE, CHECK_INTERVAL_MINUTES)
+        logger.info("%s · графік без змін · наступна перевірка через %s хв", YOUR_QUEUE, next_check_minutes)
         return
 
     message = generate_schedule_message(schedule)
@@ -78,7 +81,36 @@ def publish_changes(storage, schedule, update):
         delivered = {day: slots for day, slots in previous.items() if day >= today}
         delivered.update(schedule)
         storage.record_delivery(YOUR_QUEUE, delivered, schedule)
-        logger.info("%s · графік надіслано · наступна перевірка через %s хв", YOUR_QUEUE, CHECK_INTERVAL_MINUTES)
+        logger.info("%s · графік надіслано · наступна перевірка через %s хв", YOUR_QUEUE, next_check_minutes)
+
+
+def check_reminders(storage, schedule, now):
+    """Send a due reminder and return seconds until the next source check."""
+    wait = CHECK_INTERVAL_MINUTES * 60
+    slots = {
+        datetime.strptime(f"{day} {clock}", "%Y-%m-%d %H:%M")
+        for day, times in schedule.items() for clock in times
+    }
+    for start in sorted(slots):
+        if start - timedelta(minutes=30) in slots:
+            continue
+        local_start = start.replace(tzinfo=KYIV)
+        remaining = (local_start.astimezone(timezone.utc) - now).total_seconds()
+        if remaining <= 0:
+            continue
+        if remaining > 20 * 60:
+            wait = min(wait, remaining - 20 * 60)
+            continue
+
+        key = f"reminder:{TELEGRAM_CHAT_ID}:{YOUR_QUEUE}:{start.isoformat()}"
+        if storage.redis.exists(key):
+            continue
+        message = f"⚡ За {ceil(remaining / 60)} хв заплановане вимкнення світла о {local_start:%H:%M}."
+        if asyncio.run(send_telegram_message(TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, message)):
+            storage.redis.set(key, "sent", ex=2 * 86400)
+        else:
+            wait = min(wait, 60)
+    return wait
 
 
 def send_source_alert(error, elapsed):
@@ -106,6 +138,7 @@ def main():
     failing_since = None
     alerted = False
     while True:
+        next_check = None
         try:
             response = requests.get(SCHEDULE_URL, timeout=15)
             response.raise_for_status()
@@ -122,10 +155,13 @@ def main():
             failing_since = None
             alerted = False
             try:
-                publish_changes(storage, schedule, snapshot["fact"].get("update"))
+                checked_at = monotonic()
+                wait = check_reminders(storage, schedule, datetime.now(timezone.utc))
+                next_check = checked_at + wait
+                publish_changes(storage, schedule, snapshot["fact"].get("update"), ceil(wait / 60))
             except RedisError as exc:
                 logger.error("Помилка Redis: %s", exc)
-        sleep(CHECK_INTERVAL_MINUTES * 60)
+        sleep(CHECK_INTERVAL_MINUTES * 60 if next_check is None else max(0, next_check - monotonic()))
 
 
 if __name__ == "__main__":

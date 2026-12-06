@@ -422,3 +422,31 @@ def test_source_alert_requires_private_recipient(monkeypatch, chat_id):
     monkeypatch.setattr(main_module, "send_telegram_message", send)
     assert not main_module.send_source_alert(ValueError("bad data"), 7200)
     send.assert_not_awaited()
+
+
+def test_outage_reminder_across_midnight(monkeypatch):
+    redis_storage = ScheduleStorage("redis://localhost")
+    redis_storage.redis = fakeredis.FakeRedis()
+    monkeypatch.setattr(main_module, "TELEGRAM_CHAT_ID", "test-chat")
+    monkeypatch.setattr(main_module, "YOUR_QUEUE", "TEST_QUEUE")
+    monkeypatch.setattr(main_module, "CHECK_INTERVAL_MINUTES", 10)
+    send = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(main_module, "send_telegram_message", send)
+    schedule = {"2026-12-07": ["0:00", "0:30"]}
+    start = datetime(2026, 12, 6, 22, tzinfo=timezone.utc)
+    due = start - timedelta(minutes=20)
+    def check(plan, when):
+        return main_module.check_reminders(redis_storage, plan, when)
+    assert check(schedule, due - timedelta(seconds=75)) == 75
+    check({"2026-12-07": []}, due)  # cancelled before the deadline
+    check({**schedule, "2026-12-06": ["23:30"]}, due)  # ongoing from yesterday
+    send.assert_not_awaited()
+    assert check(schedule, due) == 60  # delivery failure
+    check(schedule, due + timedelta(minutes=1))
+    assert send.await_args.args[2] == "⚡ За 19 хв заплановане вимкнення світла о 00:00."
+    # A fresh storage client sees the delivery receipt after restart.
+    restarted = ScheduleStorage("redis://localhost")
+    restarted.redis = redis_storage.redis
+    main_module.check_reminders(restarted, schedule, due + timedelta(minutes=2))
+    check(schedule, start + timedelta(minutes=10))
+    assert send.await_count == 2
