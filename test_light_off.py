@@ -382,3 +382,41 @@ def test_restart_with_previous_version_state(redis_storage, monkeypatch):
     monkeypatch.setattr(main_module, "send_telegram_message", send)
     publish_changes(redis_storage, {"2026-11-30": ["5:00"]}, "12:00")
     send.assert_not_awaited()
+
+
+def test_private_source_alerts(monkeypatch):
+    from unittest.mock import Mock
+
+    ok = Mock()
+    ok.json.return_value = {"fact": {}}
+    missing = Mock(status_code=404)
+    missing.raise_for_status.side_effect = main_module.requests.HTTPError("404 Not Found", response=missing)
+    timeout = main_module.requests.Timeout("connection timed out")
+    polls = [missing, missing, missing, missing, missing, ok, timeout, timeout]
+    clock = iter([0, 7199, 7200, 8000, 8050, 8100, 9000, 16200])
+    now = [next(clock)]
+    send = AsyncMock(side_effect=[False, True, True])
+    monkeypatch.setattr(main_module, "monotonic", lambda: now[0])
+    monkeypatch.setattr(main_module, "sleep", lambda _: now.__setitem__(0, next(clock)))
+    monkeypatch.setattr(main_module.requests, "get", Mock(side_effect=polls))
+    monkeypatch.setattr(main_module, "read_schedule", Mock(return_value={}))
+    monkeypatch.setattr(main_module, "publish_changes", Mock())
+    monkeypatch.setattr(main_module, "send_telegram_message", send)
+    monkeypatch.setattr(main_module, "ALERT_TELEGRAM_CHAT_ID", "123")
+    monkeypatch.setattr(main_module, "TELEGRAM_CHAT_ID", "-456")
+    with pytest.raises(StopIteration):
+        main_module.main()
+    assert [call.args[1] for call in send.await_args_list] == ["123"] * 3
+    first, retry, second = [call.args[2] for call in send.await_args_list]
+    assert "404" in first and "SCHEDULE_URL" in retry
+    assert main_module.SCHEDULE_URL in first and "120 хв" in first
+    assert "connection timed out" in second
+
+
+@pytest.mark.parametrize("chat_id", ["", "-456", "@channel"])
+def test_source_alert_requires_private_recipient(monkeypatch, chat_id):
+    monkeypatch.setattr(main_module, "ALERT_TELEGRAM_CHAT_ID", chat_id)
+    send = AsyncMock()
+    monkeypatch.setattr(main_module, "send_telegram_message", send)
+    assert not main_module.send_source_alert(ValueError("bad data"), 7200)
+    send.assert_not_awaited()

@@ -79,6 +79,25 @@ def publish_changes(storage, schedule, update):
         storage.record_delivery(YOUR_QUEUE, delivered, schedule)
 
 
+def send_source_alert(error, elapsed):
+    if not ALERT_TELEGRAM_CHAT_ID.isdecimal() or int(ALERT_TELEGRAM_CHAT_ID) <= 0:
+        logger.warning("Для особистих сповіщень задайте числовий ALERT_TELEGRAM_CHAT_ID у .env")
+        return False
+
+    message = (
+        f"⚠️ Джерело графіка {YOUR_QUEUE} недоступне вже {int(elapsed // 60)} хв.\n"
+        f"Остання помилка: {type(error).__name__}: {str(error)[:600]}\n"
+        f"Джерело: {SCHEDULE_URL}"
+    )
+    if isinstance(error, requests.HTTPError) and error.response is not None and error.response.status_code in (404, 410):
+        message += (
+            "\nФайл за цією адресою не знайдено. Пошукайте актуальний data/kyiv-region.json, "
+            "перевірте його та оновіть SCHEDULE_URL у .env. Інструкція є в README."
+        )
+    message += f"\nПеревірити графік вручну: {DTEK_BOT_URL}"
+    return asyncio.run(send_telegram_message(TELEGRAM_TOKEN, ALERT_TELEGRAM_CHAT_ID, message))
+
+
 def main():
     storage = ScheduleStorage(f"redis://{REDIS_HOST}:{REDIS_PORT}/0")
     failing_since = None
@@ -93,11 +112,9 @@ def main():
             logger.warning("Графік тимчасово недоступний: %s", exc)
             if failing_since is None:
                 failing_since = monotonic()
-            if not alerted and monotonic() - failing_since >= 3600:
-                alerted = asyncio.run(send_telegram_message(
-                    TELEGRAM_TOKEN, ALERT_TELEGRAM_CHAT_ID,
-                    f"Понад годину немає підтвердженого графіка {YOUR_QUEUE}. Бот ДТЕК: {DTEK_BOT_URL}",
-                ))
+            elapsed = monotonic() - failing_since
+            if not alerted and elapsed >= timedelta(hours=2).total_seconds():
+                alerted = send_source_alert(exc, elapsed)
         else:
             failing_since = None
             alerted = False
