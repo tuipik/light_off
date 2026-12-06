@@ -1,6 +1,6 @@
 # Light Off Monitor
 
-Бот перевіряє планові відключення у Київській області кожні 10 хвилин і надсилає зміни у ваш Telegram-чат. Типова підчерга — GPV3.2. Джерело — [публічне JSON-дзеркало графіка ДТЕК](https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/kyiv-region.json).
+Бот перевіряє планові відключення у Київській області кожні 10 хвилин і надсилає зміни у ваш Telegram-чат. Типова підчерга — GPV3.2. Джерело — [публічне JSON-дзеркало графіка ДТЕК](https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json).
 
 ## Запуск або оновлення
 
@@ -16,6 +16,26 @@ docker compose logs -f light_off
 ## Актуальність
 
 Бот перевіряє регіон, успішність збору, час перевірки дзеркала та всі 24 години для підчерги. Дати графіка визначаються за Києвом. Після трьох годин без свіжої перевірки знімок вважається застарілим. Після години послідовних помилок джерела бот надсилає технічне повідомлення з посиланням на офіційний бот ДТЕК. Для технічних повідомлень можна задати окремий `ALERT_TELEGRAM_CHAT_ID`.
+
+## Як знайти та замінити адресу графіка
+
+1. Перегляньте [обговорення джерела](https://github.com/uapowerguardkit/outage-data-ua/issues). Якщо репозиторій зник, пошукайте в Google за запитом `site:github.com "outage-data-ua" "kyiv-region.json"`. На GitHub можна шукати код за запитом `path:data/kyiv-region.json "GPV3.2"`.
+2. У знайденому репозиторії відкрийте `data/kyiv-region.json`, натисніть **Raw** і скопіюйте адресу. Для автоматичних оновлень вибирайте файл з робочої гілки (наприклад, `main`). Посилання на конкретний коміт завжди показуватиме один знімок.
+3. Перевірте кандидата парсером бота. Замініть останній аргумент команди на скопійовану адресу. Вона виведе дати та півгодинні слоти для 3.2 або причину відхилення. Перевірка тільки читає JSON.
+
+```sh
+docker compose run --rm --no-deps light_off python -c '
+import sys
+from datetime import datetime, timezone
+import requests
+from main import read_schedule
+response = requests.get(sys.argv[1], timeout=15)
+response.raise_for_status()
+print(read_schedule(response.json(), "GPV3.2", datetime.now(timezone.utc)))
+' 'https://адреса-файлу'
+```
+
+Після успішної перевірки додайте в наявний `.env` рядок `SCHEDULE_URL=https://адреса-файлу` і виконайте `docker compose up -d --no-deps --force-recreate light_off`. Порожня змінна вмикає типове джерело. Для першого переходу зі старої версії застосунку один раз зберіть образ командою `docker compose up -d --build --no-deps light_off`.
 
 ## Локальний запуск
 

@@ -1,6 +1,8 @@
 import os
 
-SCHEDULE_URL = "https://raw.githubusercontent.com/Baskerville42/outage-data-ua/main/data/kyiv-region.json"
+SCHEDULE_URL = os.getenv("SCHEDULE_URL") or (
+    "https://raw.githubusercontent.com/uapowerguardkit/outage-data-ua/main/data/kyiv-region.json"
+)
 DTEK_BOT_URL = "https://t.me/DTEKKyivRegionElektromerezhiBot"
 
 try:
