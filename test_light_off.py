@@ -354,7 +354,7 @@ def test_invalid_snapshot(snapshot, failure):
         read_schedule(snapshot, "GPV3.2", NOW)
 
 
-def test_restart_delivery(snapshot, monkeypatch):
+def test_restart_delivery(snapshot, monkeypatch, caplog):
     server = fakeredis.FakeServer()
 
     def connect():
@@ -373,6 +373,8 @@ def test_restart_delivery(snapshot, monkeypatch):
     publish_changes(connect(), {"2026-11-30": []}, "11:00")
     assert send.await_count == 3
     assert len(connect().get_history(main_module.YOUR_QUEUE)) == 2
+    assert sum("графік без змін" in line for line in caplog.messages) == 1
+    assert sum("графік надіслано" in line for line in caplog.messages) == 2
 
 
 def test_restart_with_previous_version_state(redis_storage, monkeypatch):

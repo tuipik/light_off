@@ -66,6 +66,7 @@ def publish_changes(storage, schedule, update):
     current = storage.get_current_schedule(YOUR_QUEUE) or {}
     previous = current.get("schedule", {})
     if all(previous.get(day) == slots for day, slots in schedule.items()):
+        logger.info("%s · графік без змін · наступна перевірка через %s хв", YOUR_QUEUE, CHECK_INTERVAL_MINUTES)
         return
 
     message = generate_schedule_message(schedule)
@@ -77,6 +78,7 @@ def publish_changes(storage, schedule, update):
         delivered = {day: slots for day, slots in previous.items() if day >= today}
         delivered.update(schedule)
         storage.record_delivery(YOUR_QUEUE, delivered, schedule)
+        logger.info("%s · графік надіслано · наступна перевірка через %s хв", YOUR_QUEUE, CHECK_INTERVAL_MINUTES)
 
 
 def send_source_alert(error, elapsed):
@@ -99,6 +101,7 @@ def send_source_alert(error, elapsed):
 
 
 def main():
+    logger.info("Моніторинг %s запущено · інтервал перевірки %s хв", YOUR_QUEUE, CHECK_INTERVAL_MINUTES)
     storage = ScheduleStorage(f"redis://{REDIS_HOST}:{REDIS_PORT}/0")
     failing_since = None
     alerted = False
