@@ -56,6 +56,16 @@ class ScheduleStorage:
         self.redis.set(key, json.dumps(data_to_save))
         logger.info(f"💾 Збережено графік для {queue_name}")
 
+    def record_delivery(self, queue_name: str, delivered: Dict, message_schedule: Dict) -> None:
+        timestamp = datetime.now().isoformat()
+        state = json.dumps({"schedule": delivered, "saved_at": timestamp})
+        history = json.dumps({"schedule": message_schedule, "timestamp": timestamp})
+        with self.redis.pipeline(transaction=True) as transaction:
+            transaction.set(f"schedule:{queue_name}", state)
+            transaction.lpush(f"history:{queue_name}", history)
+            transaction.ltrim(f"history:{queue_name}", 0, 99)
+            transaction.execute()
+
     def has_changes(self, queue_name: str, new_schedule: Dict) -> bool:
         """
         Перевіряє чи є зміни в графіку

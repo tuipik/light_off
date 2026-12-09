@@ -1,13 +1,15 @@
 """
 Тести для ДТЕК моніторингу
 """
-import json
+from datetime import datetime, timedelta, timezone
+from unittest.mock import AsyncMock
 
 import pytest
 import fakeredis
 
+import main as main_module
 from config import REDIS_PORT, REDIS_HOST
-from main import parse_shutdowns, _extract_balanced_json
+from main import parse_shutdowns, read_schedule, publish_changes
 from senders import generate_schedule_message, calculate_total_outage_hours
 from storage import ScheduleStorage
 
@@ -320,89 +322,131 @@ class TestMessages:
         assert "Без світла: 1 год 30 хв" in message
 
 
-# ============= ТЕСТИ EXTRACT JSON =============
-
-class TestExtractJSON:
-    """Тести для витягування JSON"""
-
-    def test_extract_simple_json(self):
-        """Тест витягування простого JSON"""
-        text = 'var data = {"key": "value"};'
-        result = _extract_balanced_json(text, text.index('{'))
-
-        assert result == '{"key": "value"}'
-        assert json.loads(result) == {"key": "value"}
-
-    def test_extract_nested_json(self):
-        """Тест витягування вкладеного JSON"""
-        text = 'var data = {"outer": {"inner": "value"}};'
-        result = _extract_balanced_json(text, text.index('{'))
-
-        assert result == '{"outer": {"inner": "value"}}'
-        parsed = json.loads(result)
-        assert parsed['outer']['inner'] == 'value'
-
-    def test_extract_json_with_string_braces(self):
-        """Тест витягування JSON з дужками в рядках"""
-        text = 'var data = {"key": "value with { and }"};'
-        result = _extract_balanced_json(text, text.index('{'))
-
-        assert result == '{"key": "value with { and }"}'
-        parsed = json.loads(result)
-        assert parsed['key'] == 'value with { and }'
-
-    def test_extract_json_with_escaped_quotes(self):
-        """Тест витягування JSON з екранованими лапками"""
-        text = r'var data = {"key": "value with \" quote"};'
-        result = _extract_balanced_json(text, text.index('{'))
-
-        assert result is not None
-        assert '"key"' in result
-
-    def test_extract_json_complex(self):
-        """Тест витягування складного JSON"""
-        text = '''
-        DisconSchedule.fact = {
-            "data": {
-                "1732320000": {
-                    "GPV3.2": {"1": "yes", "2": "no"}
-                }
-            },
-            "update": "23.11.2025 19:15"
-        };
-        '''
-        start_pos = text.index('{')
-        result = _extract_balanced_json(text, start_pos)
-
-        assert result is not None
-        parsed = json.loads(result)
-        assert 'data' in parsed
-        assert 'update' in parsed
-        assert parsed['data']['1732320000']['GPV3.2']['1'] == 'yes'
-
-    def test_extract_json_invalid_start(self):
-        """Тест витягування з невалідної позиції"""
-        text = 'var data = {"key": "value"};'
-        result = _extract_balanced_json(text, 0)  # Не починається з {
-
-        assert result is None
-
-    def test_extract_json_out_of_bounds(self):
-        """Тест витягування з позиції за межами"""
-        text = 'var data = {"key": "value"};'
-        result = _extract_balanced_json(text, len(text) + 10)
-
-        assert result is None
+NOW = datetime(2026, 11, 30, 12, tzinfo=timezone.utc)
 
 
-# ============= ЗАПУСК ТЕСТІВ =============
+@pytest.fixture
+def snapshot(sample_raw_data):
+    return {
+        "regionId": "kyiv-region",
+        "lastUpdateStatus": {"ok": True, "at": NOW.isoformat()},
+        "lastUpdated": NOW.isoformat(),
+        "fact": {"data": {"1795989600": next(iter(sample_raw_data.values()))}},
+    }
 
-if __name__ == '__main__':
-    # Запуск тестів з детальним виводом
-    pytest.main([
-        __file__,
-        '-v',  # Verbose
-        '-s',  # Показувати print
-        '--tb=short',  # Коротший traceback
-        '--color=yes'  # Кольоровий вивід
-    ])
+
+@pytest.mark.parametrize("failure", ["region", "failed", "stale", "partial", "unknown", "missing"])
+def test_invalid_snapshot(snapshot, failure):
+    hours = snapshot["fact"]["data"]["1795989600"]["GPV3.2"]
+    if failure == "region":
+        snapshot["regionId"] = "kyiv"
+    elif failure == "failed":
+        snapshot["lastUpdateStatus"]["ok"] = False
+    elif failure == "stale":
+        snapshot["lastUpdateStatus"]["at"] = (NOW - timedelta(days=1)).isoformat()
+    elif failure == "partial":
+        del hours["24"]
+    elif failure == "unknown":
+        hours["8"] = "unknown"
+    else:
+        snapshot["fact"]["data"].clear()
+    with pytest.raises(ValueError):
+        read_schedule(snapshot, "GPV3.2", NOW)
+
+
+def test_restart_delivery(snapshot, monkeypatch, caplog):
+    server = fakeredis.FakeServer()
+
+    def connect():
+        storage = ScheduleStorage("redis://localhost")
+        storage.redis = fakeredis.FakeRedis(server=server, decode_responses=True)
+        return storage
+
+    schedule = read_schedule(snapshot, "GPV3.2", NOW)
+    assert list(schedule) == ["2026-11-30"]
+    send = AsyncMock(side_effect=[False, True, True])
+    monkeypatch.setattr(main_module, "send_telegram_message", send)
+    publish_changes(connect(), schedule, "09:51")
+    publish_changes(connect(), schedule, "09:51")
+    publish_changes(connect(), schedule, "10:00")
+    assert send.await_count == 2
+    publish_changes(connect(), {"2026-11-30": []}, "11:00")
+    assert send.await_count == 3
+    assert len(connect().get_history(main_module.YOUR_QUEUE)) == 2
+    assert sum("графік без змін" in line for line in caplog.messages) == 1
+    assert sum("графік надіслано" in line for line in caplog.messages) == 2
+
+
+def test_restart_with_previous_version_state(redis_storage, monkeypatch):
+    redis_storage.save_schedule("TEST_QUEUE", {"2026-11-29": [], "2026-11-30": ["5:00"]})
+    monkeypatch.setattr(main_module, "YOUR_QUEUE", "TEST_QUEUE")
+    send = AsyncMock()
+    monkeypatch.setattr(main_module, "send_telegram_message", send)
+    publish_changes(redis_storage, {"2026-11-30": ["5:00"]}, "12:00")
+    send.assert_not_awaited()
+
+
+def test_private_source_alerts(monkeypatch):
+    from unittest.mock import Mock
+
+    ok = Mock()
+    ok.json.return_value = {"fact": {}}
+    missing = Mock(status_code=404)
+    missing.raise_for_status.side_effect = main_module.requests.HTTPError("404 Not Found", response=missing)
+    timeout = main_module.requests.Timeout("connection timed out")
+    polls = [missing, missing, missing, missing, missing, ok, timeout, timeout]
+    clock = iter([0, 7199, 7200, 8000, 8050, 8100, 9000, 16200])
+    now = [next(clock)]
+    send = AsyncMock(side_effect=[False, True, True])
+    monkeypatch.setattr(main_module, "monotonic", lambda: now[0])
+    monkeypatch.setattr(main_module, "sleep", lambda _: now.__setitem__(0, next(clock)))
+    monkeypatch.setattr(main_module.requests, "get", Mock(side_effect=polls))
+    monkeypatch.setattr(main_module, "read_schedule", Mock(return_value={}))
+    monkeypatch.setattr(main_module, "publish_changes", Mock())
+    monkeypatch.setattr(main_module, "send_telegram_message", send)
+    monkeypatch.setattr(main_module, "ALERT_TELEGRAM_CHAT_ID", "123")
+    monkeypatch.setattr(main_module, "TELEGRAM_CHAT_ID", "-456")
+    with pytest.raises(StopIteration):
+        main_module.main()
+    assert [call.args[1] for call in send.await_args_list] == ["123"] * 3
+    first, retry, second = [call.args[2] for call in send.await_args_list]
+    assert "404" in first and "SCHEDULE_URL" in retry
+    assert main_module.SCHEDULE_URL in first and "120 хв" in first
+    assert "connection timed out" in second
+
+
+@pytest.mark.parametrize("chat_id", ["", "-456", "@channel"])
+def test_source_alert_requires_private_recipient(monkeypatch, chat_id):
+    monkeypatch.setattr(main_module, "ALERT_TELEGRAM_CHAT_ID", chat_id)
+    send = AsyncMock()
+    monkeypatch.setattr(main_module, "send_telegram_message", send)
+    assert not main_module.send_source_alert(ValueError("bad data"), 7200)
+    send.assert_not_awaited()
+
+
+def test_outage_reminder_across_midnight(monkeypatch):
+    redis_storage = ScheduleStorage("redis://localhost")
+    redis_storage.redis = fakeredis.FakeRedis()
+    monkeypatch.setattr(main_module, "TELEGRAM_CHAT_ID", "test-chat")
+    monkeypatch.setattr(main_module, "YOUR_QUEUE", "TEST_QUEUE")
+    monkeypatch.setattr(main_module, "CHECK_INTERVAL_MINUTES", 10)
+    send = AsyncMock(side_effect=[False, True])
+    monkeypatch.setattr(main_module, "send_telegram_message", send)
+    schedule = {"2026-12-07": ["0:00", "0:30"]}
+    start = datetime(2026, 12, 6, 22, tzinfo=timezone.utc)
+    due = start - timedelta(minutes=20)
+    def check(plan, when):
+        return main_module.check_reminders(redis_storage, plan, when)
+    assert check(schedule, due - timedelta(seconds=75)) == 75
+    check({"2026-12-07": []}, due)  # cancelled before the deadline
+    check({**schedule, "2026-12-06": ["23:30"]}, due)  # ongoing from yesterday
+    send.assert_not_awaited()
+    assert check(schedule, due) == 60  # delivery failure
+    check(schedule, due + timedelta(minutes=1))
+    assert send.await_args.args[2] == "⚡ За 19 хв заплановане вимкнення світла о 00:00."
+    # A fresh storage client sees the delivery receipt after restart.
+    restarted = ScheduleStorage("redis://localhost")
+    restarted.redis = redis_storage.redis
+    main_module.check_reminders(restarted, schedule, due + timedelta(minutes=2))
+    check(schedule, start + timedelta(minutes=10))
+    assert send.await_count == 2

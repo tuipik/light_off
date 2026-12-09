@@ -1,470 +1,167 @@
-"""
-Основний скрипт моніторингу графіків ДТЕК
-"""
 import asyncio
-import json
-import re
-from datetime import datetime, timezone
-from time import sleep
+from math import ceil
+from datetime import datetime, timedelta, timezone
+from time import monotonic, sleep
+from zoneinfo import ZoneInfo
 
-import pytz
 import requests
-from playwright.sync_api import sync_playwright, TimeoutError as PlaywrightTimeoutError, Error as PlaywrightError
+from redis.exceptions import RedisError
 
 from config import (
-    SHUTDOWNS_URL,
-    YOUR_QUEUE,
-    CHECK_INTERVAL_MINUTES,
-    TIMEZONE, REDIS_HOST, REDIS_PORT, TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, ALERT_TELEGRAM_CHAT_ID,
-    PLAYWRIGHT_BROWSER, PLAYWRIGHT_PROFILE_DIR, PLAYWRIGHT_HEADLESS, PLAYWRIGHT_USER_AGENT,
-    AUTO_HEADFUL_ON_BLOCK, ENABLE_HTTP_PREFETCH, MAX_BACKOFF_MINUTES, MIN_BLOCK_BACKOFF_MINUTES,
-    BLOCK_ALERT_COOLDOWN_MINUTES,
-    PLAYWRIGHT_GOTO_TIMEOUT_MS, HTTP_TIMEOUT_SECONDS, DTEK_COOKIE
+    ALERT_TELEGRAM_CHAT_ID, CHECK_INTERVAL_MINUTES, DTEK_BOT_URL, REDIS_HOST,
+    REDIS_PORT, SCHEDULE_URL, TELEGRAM_CHAT_ID, TELEGRAM_TOKEN, YOUR_QUEUE,
 )
 from logger import logger
-from senders import send_telegram_message, generate_schedule_message
+from senders import generate_schedule_message, send_telegram_message
 from storage import ScheduleStorage
 
-
-def _looks_like_blocked_page(content: str) -> bool:
-    return "Incapsula incident ID" in content or "_Incapsula_Resource" in content
-
-
-def _calculate_backoff_seconds(error_count: int) -> int:
-    # Exponential backoff with cap, but never faster than the normal interval.
-    base = 60
-    max_backoff = max(1, MAX_BACKOFF_MINUTES) * 60
-    backoff = min(base * (2 ** (error_count - 1)), max_backoff)
-    return max(backoff, CHECK_INTERVAL_MINUTES * 60)
-
-
-def _http_fetch_shutdowns():
-    headers = {}
-    if PLAYWRIGHT_USER_AGENT:
-        headers["User-Agent"] = PLAYWRIGHT_USER_AGENT
-    if DTEK_COOKIE:
-        headers["Cookie"] = DTEK_COOKIE
-
-    try:
-        resp = requests.get(
-            SHUTDOWNS_URL,
-            headers=headers,
-            timeout=HTTP_TIMEOUT_SECONDS,
-            allow_redirects=True,
-        )
-    except requests.RequestException as e:
-        logger.warning(f"⚠️ HTTP fetch error: {e}")
-        return None, "error"
-
-    content = resp.text
-    if _looks_like_blocked_page(content):
-        logger.warning("⚠️ HTTP fetch отримав Incapsula challenge.")
-        return None, "blocked"
-
-    if "DisconSchedule.fact" in content:
-        logger.info("✅ HTML отримано через HTTP без браузера")
-        return content, "ok"
-
-    return None, "error"
-
-
-def get_shutdowns_html(force_headful: bool = False):
-    """Отримує HTML сторінки через Playwright"""
-    if ENABLE_HTTP_PREFETCH:
-        http_content, http_status = _http_fetch_shutdowns()
-        if http_status == "ok":
-            return http_content, "ok"
-
-    with sync_playwright() as p:
-        browser_type = getattr(p, PLAYWRIGHT_BROWSER, p.chromium)
-        context = browser_type.launch_persistent_context(
-            PLAYWRIGHT_PROFILE_DIR,
-            headless=PLAYWRIGHT_HEADLESS if not force_headful else False,
-            viewport={"width": 1280, "height": 720},
-            locale="uk-UA",
-            timezone_id=TIMEZONE,
-        )
-
-        try:
-            if DTEK_COOKIE:
-                cookies = []
-                for part in DTEK_COOKIE.split(";"):
-                    part = part.strip()
-                    if not part or "=" not in part:
-                        continue
-                    name, value = part.split("=", 1)
-                    cookies.append(
-                        {
-                            "name": name.strip(),
-                            "value": value.strip(),
-                            "domain": "www.dtek-krem.com.ua",
-                            "path": "/",
-                        }
-                    )
-                if cookies:
-                    logger.info(f"🍪 Передаю cookies у browser context: {len(cookies)} шт.")
-                    context.add_cookies(cookies)
-            page = context.new_page()
-            if PLAYWRIGHT_USER_AGENT:
-                logger.info("🧭 Використовую кастомний User-Agent для Playwright.")
-                page.set_extra_http_headers({"User-Agent": PLAYWRIGHT_USER_AGENT})
-            page.set_default_navigation_timeout(PLAYWRIGHT_GOTO_TIMEOUT_MS)
-
-            logger.info(f"🔄 Завантажую {SHUTDOWNS_URL}...")
-            try:
-                page.goto(SHUTDOWNS_URL, wait_until="domcontentloaded", timeout=PLAYWRIGHT_GOTO_TIMEOUT_MS)
-            except PlaywrightTimeoutError:
-                logger.warning(f"⚠️ Timeout {PLAYWRIGHT_GOTO_TIMEOUT_MS}ms при завантаженні, пробую взяти content.")
-            except PlaywrightError as e:
-                logger.error(f"❌ Помилка завантаження сторінки: {e}")
-                return None, "error"
-
-            page.wait_for_timeout(3000)
-            try:
-                page.wait_for_function(
-                    "() => document.body && document.body.innerText.includes('DisconSchedule.fact')",
-                    timeout=20000
-                )
-            except Exception:
-                pass
-
-            try:
-                content = page.content()
-            except PlaywrightError as e:
-                logger.error(f"❌ Не вдалося прочитати content сторінки: {e}")
-                return None, "error"
-
-            if _looks_like_blocked_page(content):
-                logger.error("❌ Сайт повернув Incapsula challenge.")
-                # Give the JS challenge a chance to set cookies, then retry once in the same context.
-                logger.info("⏳ Очікую 15с і роблю повторний запит у тому ж контексті...")
-                page.wait_for_timeout(15000)
-                try:
-                    page.reload(wait_until="domcontentloaded", timeout=PLAYWRIGHT_GOTO_TIMEOUT_MS)
-                    page.wait_for_timeout(3000)
-                    content = page.content()
-                except PlaywrightError as e:
-                    logger.error(f"❌ Retry після challenge завершився помилкою: {e}")
-                    return None, "blocked"
-
-                if _looks_like_blocked_page(content):
-                    return None, "blocked"
-
-            logger.info(f"✅ Отримано {len(content)} байт")
-            return content, "ok"
-        finally:
-            context.close()
-
-
-def extract_schedule_data(html):
-    """Витягує дані з DisconSchedule.fact"""
-    try:
-        start_pattern = r'DisconSchedule\.fact\s*=\s*'
-        start_match = re.search(start_pattern, html)
-
-        if not start_match:
-            logger.error("❌ Не знайдено 'DisconSchedule.fact ='")
-            return None
-
-        start_pos = start_match.end()
-        json_str = _extract_balanced_json(html, start_pos)
-
-        if not json_str:
-            logger.error("❌ Не вдалося витягнути JSON об'єкт")
-            return None
-
-        # Очищаємо від коментарів
-        json_str = re.sub(r'//.*?\n', '\n', json_str)
-        json_str = re.sub(r'/\*.*?\*/', '', json_str, flags=re.DOTALL)
-
-        fact_data = json.loads(json_str)
-
-        if 'data' not in fact_data:
-            logger.error("❌ Поле 'data' не знайдено")
-            return None
-
-        schedule_data = fact_data['data']
-        logger.info(f"✅ Знайдено {len(schedule_data)} дат(и) з графіками")
-
-        update = fact_data.get('update', "")
-        if update:
-            logger.info(f"ℹ️  Оновлено на сайті: {update}")
-
-        return {
-            'data': schedule_data,
-            'update': update,
-            'today': fact_data.get('today')
-        }
-
-    except json.JSONDecodeError as e:
-        logger.error(f"❌ Помилка парсингу JSON: {e}")
-        return None
-    except Exception as e:
-        logger.error(f"❌ Помилка: {e}")
-        return None
-
-
-def _extract_balanced_json(text, start_pos):
-    """Витягує JSON об'єкт з балансуванням дужок"""
-    if start_pos >= len(text) or text[start_pos] != '{':
-        return None
-
-    depth = 0
-    in_string = False
-    escape = False
-
-    for i in range(start_pos, len(text)):
-        char = text[i]
-
-        if escape:
-            escape = False
-            continue
-
-        if char == '\\':
-            escape = True
-            continue
-
-        if char == '"':
-            in_string = not in_string
-            continue
-
-        if in_string:
-            continue
-
-        if char == '{':
-            depth += 1
-        elif char == '}':
-            depth -= 1
-            if depth == 0:
-                return text[start_pos:i + 1]
-
-    return None
+KYIV = ZoneInfo("Europe/Kyiv")
+HOURS = {str(hour) for hour in range(1, 25)}
+OFF_MINUTES = {"no": (0, 30), "first": (0,), "second": (30,), "yes": ()}
 
 
 def parse_shutdowns(data, queue_name):
-    """
-    Парсить графік відключень для конкретної черги
+    schedule = {}
+    for timestamp, groups in data.items():
+        day = datetime.fromtimestamp(int(timestamp), KYIV).date().isoformat()
+        if queue_name not in groups:
+            continue
+        hours = groups[queue_name]
+        if not isinstance(hours, dict) or hours.keys() != HOURS:
+            raise ValueError(f"Неповний графік {queue_name} на {day}")
+        slots = []
+        for hour in range(24):
+            status = hours[str(hour + 1)]
+            if status not in OFF_MINUTES:
+                raise ValueError(f"Невідомий статус на {day}: {status!r}")
+            slots.extend(f"{hour}:{minute:02d}" for minute in OFF_MINUTES[status])
+        schedule[day] = slots
+    return dict(sorted(schedule.items()))
 
-    Args:
-        data: Дані з DisconSchedule.fact.data
-        queue_name: Назва черги (наприклад 'GPV3.2')
 
-    Returns:
-        Dict з датами та часами відключень
-        Формат: {'2024-11-23': ['5:00', '5:30', '6:00'], ...}
-    """
-    result = {}
-    tz = pytz.timezone(TIMEZONE)
+def read_schedule(snapshot, queue_name, now):
+    if snapshot["regionId"] != "kyiv-region":
+        raise ValueError("Джерело повернуло інший регіон")
+    status = snapshot["lastUpdateStatus"]
+    if status["ok"] is not True:
+        raise ValueError("Остання перевірка дзеркала неуспішна")
+    checked_at = datetime.fromisoformat(status["at"].replace("Z", "+00:00"))
+    if not timedelta(0) <= now - checked_at <= timedelta(hours=3):
+        raise ValueError("Час перевірки дзеркала поза допустимим діапазоном")
 
-    for utc_timestamp, groups in data.items():
-        # Конвертуємо timestamp в локальну дату
-        try:
-            if not str(utc_timestamp).isdigit():
-                continue
-
-            utc_date = datetime.fromtimestamp(int(utc_timestamp), tz=timezone.utc)
-            local_date = utc_date.astimezone(tz).strftime('%Y-%m-%d')
-
+    today = now.astimezone(KYIV).date()
+    wanted = {today, today + timedelta(days=1)}
+    data = {}
+    for timestamp, groups in snapshot["fact"]["data"].items():
+        if datetime.fromtimestamp(int(timestamp), KYIV).date() in wanted:
             if queue_name not in groups:
-                continue
+                raise ValueError(f"Відсутня черга {queue_name}")
+            data[timestamp] = groups
+    schedule = parse_shutdowns(data, queue_name)
+    if today.isoformat() not in schedule:
+        raise ValueError("Графік на сьогодні відсутній")
+    return schedule
 
-            hours = groups[queue_name]
-            # Представляємо відключення як 30-хвилинні слоти (час початку слоту)
-            half_hour_slots = []
 
-            for hour, status in hours.items():
-                hour_int = int(hour)
-                if hour_int < 1 or hour_int > 24:
-                    continue
+def publish_changes(storage, schedule, update, next_check_minutes=None):
+    if next_check_minutes is None:
+        next_check_minutes = CHECK_INTERVAL_MINUTES
+    current = storage.get_current_schedule(YOUR_QUEUE) or {}
+    previous = current.get("schedule", {})
+    if all(previous.get(day) == slots for day, slots in schedule.items()):
+        logger.info("%s · графік без змін · наступна перевірка через %s хв", YOUR_QUEUE, next_check_minutes)
+        return
 
-                hour_start_minutes = (hour_int - 1) * 60
+    message = generate_schedule_message(schedule)
+    if update:
+        message += f"\nОстаннє оновлення: {update}"
+    if asyncio.run(send_telegram_message(TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, message)):
+        # Keep a previously delivered tomorrow if the mirror temporarily omits it.
+        today = min(schedule)
+        delivered = {day: slots for day, slots in previous.items() if day >= today}
+        delivered.update(schedule)
+        storage.record_delivery(YOUR_QUEUE, delivered, schedule)
+        logger.info("%s · графік надіслано · наступна перевірка через %s хв", YOUR_QUEUE, next_check_minutes)
 
-                # yes: світло є увесь слот
-                # first: відключення у першій половині години (XX:00-XX:30)
-                # second: відключення у другій половині години (XX:30-XX+1:00)
-                # no: відключення увесь слот (дві половини)
-                if status == "no":
-                    half_hour_slots.extend([hour_start_minutes, hour_start_minutes + 30])
-                elif status == "first":
-                    half_hour_slots.append(hour_start_minutes)
-                elif status == "second":
-                    half_hour_slots.append(hour_start_minutes + 30)
-        except ValueError:
+
+def check_reminders(storage, schedule, now):
+    """Send a due reminder and return seconds until the next source check."""
+    wait = CHECK_INTERVAL_MINUTES * 60
+    slots = {
+        datetime.strptime(f"{day} {clock}", "%Y-%m-%d %H:%M")
+        for day, times in schedule.items() for clock in times
+    }
+    for start in sorted(slots):
+        if start - timedelta(minutes=30) in slots:
+            continue
+        local_start = start.replace(tzinfo=KYIV)
+        remaining = (local_start.astimezone(timezone.utc) - now).total_seconds()
+        if remaining <= 0:
+            continue
+        if remaining > 20 * 60:
+            wait = min(wait, remaining - 20 * 60)
             continue
 
-        unique_sorted_slots = sorted(set(half_hour_slots))
-        result[local_date] = [f"{slot // 60}:{slot % 60:02d}" for slot in unique_sorted_slots]
+        key = f"reminder:{TELEGRAM_CHAT_ID}:{YOUR_QUEUE}:{start.isoformat()}"
+        if storage.redis.exists(key):
+            continue
+        message = f"⚡ За {ceil(remaining / 60)} хв заплановане вимкнення світла о {local_start:%H:%M}."
+        if asyncio.run(send_telegram_message(TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, message)):
+            storage.redis.set(key, "sent", ex=2 * 86400)
+        else:
+            wait = min(wait, 60)
+    return wait
 
-    return result
+
+def send_source_alert(error, elapsed):
+    if not ALERT_TELEGRAM_CHAT_ID.isdecimal() or int(ALERT_TELEGRAM_CHAT_ID) <= 0:
+        logger.warning("Для особистих сповіщень задайте числовий ALERT_TELEGRAM_CHAT_ID у .env")
+        return False
+
+    message = (
+        f"⚠️ Джерело графіка {YOUR_QUEUE} недоступне вже {int(elapsed // 60)} хв.\n"
+        f"Остання помилка: {type(error).__name__}: {str(error)[:600]}\n"
+        f"Джерело: {SCHEDULE_URL}"
+    )
+    if isinstance(error, requests.HTTPError) and error.response is not None and error.response.status_code in (404, 410):
+        message += (
+            "\nФайл за цією адресою не знайдено. Пошукайте актуальний data/kyiv-region.json, "
+            "перевірте його та оновіть SCHEDULE_URL у .env. Інструкція є в README."
+        )
+    message += f"\nПеревірити графік вручну: {DTEK_BOT_URL}"
+    return asyncio.run(send_telegram_message(TELEGRAM_TOKEN, ALERT_TELEGRAM_CHAT_ID, message))
 
 
 def main():
-    """Головна функція моніторингу"""
-    print("=" * 60)
-    print("🚀 ДТЕК Моніторинг Графіків Відключень")
-    print("=" * 60)
-    print(f"📍 Черга: {YOUR_QUEUE}")
-    print(f"⏱️  Інтервал: {CHECK_INTERVAL_MINUTES} хв")
-    print(f"💾 Redis: redis://{REDIS_HOST}:{REDIS_PORT}/0")
-    print("=" * 60)
-    print(f"🌐 Browser: {PLAYWRIGHT_BROWSER} | headless: {PLAYWRIGHT_HEADLESS}")
-    print(
-        f"⏳ Backoff: max={MAX_BACKOFF_MINUTES} хв | "
-        f"min_block={MIN_BLOCK_BACKOFF_MINUTES} хв | "
-        f"auto_headful_on_block={AUTO_HEADFUL_ON_BLOCK}"
-    )
-    print(
-        f"🔐 HTTP prefetch: {ENABLE_HTTP_PREFETCH} | "
-        f"block_alert_cooldown={BLOCK_ALERT_COOLDOWN_MINUTES} хв"
-    )
-    print(
-        f"🍪 DTEK_COOKIE: {'set' if bool(DTEK_COOKIE) else 'empty'} | "
-        f"UA: {'set' if bool(PLAYWRIGHT_USER_AGENT) else 'empty'}"
-    )
-    print(
-        f"📣 Alerts chat: {'custom' if bool(ALERT_TELEGRAM_CHAT_ID) else 'default TELEGRAM_CHAT_ID'}"
-    )
-    print()
-
-    # Ініціалізуємо Redis
-    storage = ScheduleStorage(f'redis://{REDIS_HOST}:{REDIS_PORT}/0')
-
-    # Перевіряємо підключення
-    if not storage.ping():
-        logger.error("❌ Не вдалося підключитися до Redis!")
-        print("Запустіть Redis: docker run -d -p 6379:6379 redis")
-        return
-
-    logger.info("✅ З'єднання з Redis успішне\n")
-
-    iteration = 0
-    error_count = 0
-    block_count = 0
-    attempted_headful = False
-    last_block_alert_ts = None
-
+    logger.info("Моніторинг %s запущено · інтервал перевірки %s хв", YOUR_QUEUE, CHECK_INTERVAL_MINUTES)
+    storage = ScheduleStorage(f"redis://{REDIS_HOST}:{REDIS_PORT}/0")
+    failing_since = None
+    alerted = False
     while True:
+        next_check = None
         try:
-            iteration += 1
-            current_time = datetime.now().strftime('%Y-%m-%d %H:%M:%S')
-
-            print(f"\n{'=' * 60}")
-            print(f"🔄 Ітерація #{iteration} - {current_time}")
-            print(f"{'=' * 60}")
-
-            # 1. Отримуємо HTML
-            force_headful = AUTO_HEADFUL_ON_BLOCK and not attempted_headful and block_count > 0
-            if force_headful:
-                logger.warning("⚠️ Спроба headful-режиму через xvfb для проходження Incapsula.")
-            html, status = get_shutdowns_html(force_headful=force_headful)
-            if force_headful:
-                attempted_headful = True
-
-            if not html:
-                error_count += 1
-                if status == "blocked":
-                    if AUTO_HEADFUL_ON_BLOCK:
-                        block_count += 1
-                    alert_chat_id = ALERT_TELEGRAM_CHAT_ID or TELEGRAM_CHAT_ID
-                    if TELEGRAM_TOKEN and alert_chat_id:
-                        now_ts = datetime.now().timestamp()
-                        cooldown_sec = max(1, BLOCK_ALERT_COOLDOWN_MINUTES) * 60
-                        should_send_alert = (
-                            last_block_alert_ts is None or (now_ts - last_block_alert_ts) >= cooldown_sec
-                        )
-                        if should_send_alert:
-                            try:
-                                asyncio.run(
-                                    send_telegram_message(
-                                        TELEGRAM_TOKEN,
-                                        alert_chat_id,
-                                        "⚠️ Сайт вимагає перевірку людини (Incapsula). "
-                                        "Потрібно оновити cookies або пройти перевірку вручну.",
-                                    )
-                                )
-                                last_block_alert_ts = now_ts
-                            except Exception:
-                                pass
-                        else:
-                            remaining_min = int((cooldown_sec - (now_ts - last_block_alert_ts)) // 60)
-                            logger.info(f"ℹ️ Alert про блок вже надіслано, повтор через ~{remaining_min} хв.")
-                    wait_seconds = max(_calculate_backoff_seconds(error_count), MIN_BLOCK_BACKOFF_MINUTES * 60)
-                    logger.error(
-                        f"⛔ Заблоковано Incapsula, спроба №{error_count}, наступна через {wait_seconds // 60} хв"
-                    )
-                else:
-                    wait_seconds = _calculate_backoff_seconds(error_count)
-                    logger.error(
-                        f"⚠️ Помилка завантаження, спроба №{error_count}, наступна через {wait_seconds // 60} хв"
-                    )
-                sleep(wait_seconds)
-                continue
-
-            # 2. Парсимо дані
-            payload = extract_schedule_data(html)
-
-            if not payload:
-                logger.error("❌ Не вдалося розпарсити дані")
-                error_count += 1
-                wait_seconds = _calculate_backoff_seconds(error_count)
-                logger.error(
-                    f"⚠️ Помилка парсингу, спроба №{error_count}, наступна через {wait_seconds // 60} хв"
-                )
-                sleep(wait_seconds)
-                continue
-
-            raw_data = payload['data']
-
-            # 3. Обробляємо графік для нашої черги
-            schedule = parse_shutdowns(raw_data, YOUR_QUEUE)
-
-            if not schedule:
-                logger.info(f"⚠️  Графік для черги {YOUR_QUEUE} порожній")
-                error_count = 0
-                sleep(CHECK_INTERVAL_MINUTES * 60)
-                continue
-
-            logger.info(f"\n📊 Графік відключень для {YOUR_QUEUE}:")
-            for date, times in schedule.items():
-                logger.info(f"   {date}: {', '.join(times)}")
-
-            # 4. Перевіряємо зміни
-            if storage.has_changes(YOUR_QUEUE, schedule):
-                logger.info("\n🔔 ЗНАЙДЕНО ЗМІНИ В ГРАФІКУ!")
-
-                message = generate_schedule_message(schedule)
-                if payload.get('update'):
-                    message += f"\nОстаннє оновлення: {payload['update']}"
-
-                # Відправляємо повідомлення
-                asyncio.run(send_telegram_message(TELEGRAM_TOKEN, TELEGRAM_CHAT_ID, message))
-
-                # Зберігаємо новий графік
-                storage.save_schedule(YOUR_QUEUE, schedule)  # Вкажіть ваші дані для Telegram
-                storage.save_history(YOUR_QUEUE, schedule)
-
-            else:
-                logger.info("\nℹ️  Графік не змінився")
-
-            # 5. Чекаємо до наступної перевірки
-            print(f"\n⏳ Наступна перевірка через {CHECK_INTERVAL_MINUTES} хв...")
-            error_count = 0
-            block_count = 0
-            attempted_headful = False
-            sleep(CHECK_INTERVAL_MINUTES * 60)
-
-        except KeyboardInterrupt:
-            logger.info("\n\n⛔ Моніторинг зупинено користувачем")
-            break
-
-        except Exception as e:
-            logger.error(f"\n❌ Неочікувана помилка: {e}")
-            import traceback
-            traceback.print_exc()
-            error_count += 1
-            wait_seconds = _calculate_backoff_seconds(error_count)
-            logger.error(f"\n⏳ Повторна спроба через {wait_seconds // 60} хвилин...")
-            sleep(wait_seconds)
+            response = requests.get(SCHEDULE_URL, timeout=15)
+            response.raise_for_status()
+            snapshot = response.json()
+            schedule = read_schedule(snapshot, YOUR_QUEUE, datetime.now(timezone.utc))
+        except (requests.RequestException, ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError) as exc:
+            logger.warning("Графік тимчасово недоступний: %s", exc)
+            if failing_since is None:
+                failing_since = monotonic()
+            elapsed = monotonic() - failing_since
+            if not alerted and elapsed >= timedelta(hours=2).total_seconds():
+                alerted = send_source_alert(exc, elapsed)
+        else:
+            failing_since = None
+            alerted = False
+            try:
+                checked_at = monotonic()
+                wait = check_reminders(storage, schedule, datetime.now(timezone.utc))
+                next_check = checked_at + wait
+                publish_changes(storage, schedule, snapshot["fact"].get("update"), ceil(wait / 60))
+            except RedisError as exc:
+                logger.error("Помилка Redis: %s", exc)
+        sleep(CHECK_INTERVAL_MINUTES * 60 if next_check is None else max(0, next_check - monotonic()))
 
 
 if __name__ == "__main__":
